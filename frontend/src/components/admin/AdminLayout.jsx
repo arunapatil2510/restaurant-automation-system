@@ -6,6 +6,7 @@ import {
   ShoppingBag, 
   Tag, 
   ChefHat, 
+  Sparkles,
   LogOut, 
   ExternalLink,
   Shield,
@@ -30,6 +31,7 @@ export const AdminLayout = () => {
     { path: '/admin/orders', label: 'Live Orders', icon: <ShoppingBag size={18} /> },
     { path: '/admin/offers', label: 'Offers & Promos', icon: <Tag size={18} /> },
     { path: '/admin/kitchen', label: 'Kitchen KDS', icon: <ChefHat size={18} /> },
+    { path: '/admin/ai-insights', label: 'AI Insights', icon: <Sparkles size={18} /> },
   ];
 
   return (

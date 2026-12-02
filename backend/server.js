@@ -13,6 +13,7 @@ const orderRoutes = require('./routes/orderRoutes');
 const kitchenOrderRoutes = require('./routes/kitchenOrderRoutes');
 const voiceRoutes = require('./routes/voiceRoutes');
 const adminRoutes = require('./routes/adminRoutes');
+const analyticsRoutes = require('./routes/analyticsRoutes');
 
 // Initialize Express App
 const app = express();
@@ -39,6 +40,7 @@ app.use('/api/orders', orderRoutes);
 app.use('/api/kitchen/orders', kitchenOrderRoutes);
 app.use('/api/voice', voiceRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/analytics', analyticsRoutes);
 
 // Health Check Endpoint
 app.get('/api/health', (req, res) => {

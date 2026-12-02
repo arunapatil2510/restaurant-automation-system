@@ -21,6 +21,7 @@ import { AdminMenuPage } from './pages/admin/AdminMenuPage';
 import { AdminOrdersPage } from './pages/admin/AdminOrdersPage';
 import { AdminOffersPage } from './pages/admin/AdminOffersPage';
 import { AdminKitchenPage } from './pages/admin/AdminKitchenPage';
+import { AdminAIInsightsPage } from './pages/admin/AdminAIInsightsPage';
 
 // Customer Layout with Public Navbar & Footer
 const CustomerLayout = () => {
@@ -67,6 +68,7 @@ function App() {
               <Route path="orders" element={<AdminOrdersPage />} />
               <Route path="offers" element={<AdminOffersPage />} />
               <Route path="kitchen" element={<AdminKitchenPage />} />
+              <Route path="ai-insights" element={<AdminAIInsightsPage />} />
             </Route>
           </Routes>
         </CartProvider>
