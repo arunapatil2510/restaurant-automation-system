@@ -8,6 +8,12 @@ const DEMO_PAYMENT_METHODS = new Set(['upi_demo', 'card_demo']);
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const DAY_ORDER_MON_FIRST = [1, 2, 3, 4, 5, 6, 0];
 
+const DEFAULT_ANALYTICS_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_ANALYTICS_FALLBACK_MODEL = 'gemini-flash-lite-latest';
+const ANALYTICS_ATTEMPT_TIMEOUT_MS = 10500;
+const ANALYTICS_TOTAL_BUDGET_MS = 22000;
+const MIN_FALLBACK_BUDGET_MS = 4000;
+
 const INSIGHT_CATEGORIES = [
   'Revenue Opportunities',
   'Menu Strategy',
@@ -340,7 +346,8 @@ const buildMenuAnalytics = (currentOrders, menuItems) => {
           categorySlug: 'other',
           type: line.type || 'veg',
           price: Number(line.price) || 0,
-          isAvailable: true,
+          // Historical unlisted/deleted dishes must not enter active promo candidates
+          isAvailable: false,
           isSpecial: false,
           quantitySold: 0,
           revenue: 0,
@@ -517,7 +524,7 @@ const getAnalyticsSummary = async (periodParam = '7d') => {
     })
       .select('tableNumber totalAmount paymentMethod paymentStatus orderStatus notes customerName createdAt')
       .lean(),
-    MenuItem.find({})
+    MenuItem.find({ isDeleted: { $ne: true } })
       .select('name categorySlug price type isAvailable isSpecial')
       .lean(),
   ]);
@@ -621,8 +628,316 @@ const buildGeminiPayload = (summary) => ({
   },
 });
 
+const sanitizeLogMessage = (message) =>
+  String(message || '')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/\b(AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z._-]{10,})\b/g, '[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
+
+const getAnalyticsModelConfig = () => {
+  const primaryModel = (process.env.GEMINI_ANALYTICS_MODEL || '').trim() || DEFAULT_ANALYTICS_MODEL;
+  const fallbackModel =
+    (process.env.GEMINI_ANALYTICS_FALLBACK_MODEL || '').trim() || DEFAULT_ANALYTICS_FALLBACK_MODEL;
+  const models = Array.from(new Set([primaryModel, fallbackModel].filter(Boolean)));
+  return { primaryModel, fallbackModel, models };
+};
+
+const buildInsightsResponseSchema = () => ({
+  type: Type.OBJECT,
+  properties: {
+    executiveSummary: {
+      type: Type.STRING,
+      description:
+        'A 1-2 sentence factual overview grounded strictly in the provided sales, payment breakdown, and order metrics, noting limited sample size if order count is small and making no cost or margin claims.',
+    },
+    recommendations: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          category: {
+            type: Type.STRING,
+            enum: INSIGHT_CATEGORIES,
+          },
+          title: {
+            type: Type.STRING,
+            description:
+              'Short, clear heading (3-7 words) referencing sales, pricing, or operations without claiming profit margins or costs.',
+          },
+          observation: {
+            type: Type.STRING,
+            description:
+              'Specific observation citing actual numbers from the input data (including pending vs confirmed revenue or small sample size where relevant), with zero cost or profit-margin assumptions.',
+          },
+          recommendation: {
+            type: Type.STRING,
+            description:
+              'Concrete, actionable step based strictly on observed sales revenue, menu prices, payment status, and order timing—never assuming ingredient costs, profit margins, or labor costs.',
+          },
+        },
+        required: ['category', 'title', 'observation', 'recommendation'],
+      },
+    },
+  },
+  required: ['executiveSummary', 'recommendations'],
+});
+
+const classifyGeminiError = (err, modelName) => {
+  const status = err?.status || err?.statusCode;
+  const name = err?.name || '';
+  const causeCode = err?.code || err?.cause?.code || '';
+  const combinedMsg = `${err?.message || ''} ${err?.cause?.message || ''}`.trim();
+
+  if (
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    status === 408 ||
+    status === 504 ||
+    ['ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(causeCode) ||
+    /\b(aborted|timeout|timed out)\b/i.test(combinedMsg)
+  ) {
+    return {
+      retryable: true,
+      error: new AnalyticsServiceError(
+        'GEMINI_TIMEOUT',
+        504,
+        'Gemini AI timed out while generating insights. Please try again; regular analytics remain available.'
+      ),
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /api key|permission_denied|permission denied|unauthorized/i.test(combinedMsg)
+  ) {
+    return {
+      retryable: false,
+      error: new AnalyticsServiceError(
+        'GEMINI_AUTH_ERROR',
+        503,
+        'Gemini AI authentication failed. Please verify GEMINI_API_KEY on the server; regular analytics remain available.'
+      ),
+    };
+  }
+
+  if (status === 429 || /quota|rate limit|resource_exhausted|too many requests/i.test(combinedMsg)) {
+    return {
+      retryable: true,
+      error: new AnalyticsServiceError(
+        'GEMINI_QUOTA_EXCEEDED',
+        503,
+        'Gemini AI quota or rate limit exceeded. Please try again later; regular analytics remain available.'
+      ),
+    };
+  }
+
+  if (status === 503 || /high demand|unavailable|overloaded|try again later/i.test(combinedMsg)) {
+    return {
+      retryable: true,
+      error: new AnalyticsServiceError(
+        'GEMINI_HIGH_DEMAND',
+        503,
+        'Gemini AI is currently experiencing high demand. Please try again shortly; regular analytics remain available.'
+      ),
+    };
+  }
+
+  if (status === 404 || /not_found|no longer available/i.test(combinedMsg)) {
+    return {
+      retryable: true,
+      error: new AnalyticsServiceError(
+        'GEMINI_MODEL_NOT_FOUND',
+        502,
+        `Configured Gemini analytics model '${modelName}' is unavailable or unsupported. Regular analytics remain available.`
+      ),
+    };
+  }
+
+  const networkErrorCodes = [
+    'ENOTFOUND',
+    'ECONNREFUSED',
+    'EAI_AGAIN',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'ECONNRESET',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ];
+  if (
+    networkErrorCodes.includes(causeCode) ||
+    /fetch failed|enotfound|econnrefused|econnreset|network/i.test(combinedMsg)
+  ) {
+    const transientSocket = causeCode === 'ECONNRESET' || causeCode === 'UND_ERR_CONNECT_TIMEOUT';
+    return {
+      retryable: transientSocket,
+      error: new AnalyticsServiceError(
+        'GEMINI_NETWORK_ERROR',
+        503,
+        'Network error while connecting to Gemini AI service. Please check server connectivity; regular analytics remain available.'
+      ),
+    };
+  }
+
+  if (status === 400 || /invalid_argument/i.test(combinedMsg)) {
+    return {
+      retryable: false,
+      error: new AnalyticsServiceError(
+        'GEMINI_BAD_REQUEST',
+        502,
+        'Gemini AI rejected the analytics request format. Regular analytics remain available.'
+      ),
+    };
+  }
+
+  if (status >= 500) {
+    return {
+      retryable: true,
+      error: new AnalyticsServiceError(
+        'GEMINI_UPSTREAM_ERROR',
+        502,
+        'Gemini AI service encountered a temporary upstream error. Please try again shortly; regular analytics remain available.'
+      ),
+    };
+  }
+
+  return {
+    retryable: true,
+    error: new AnalyticsServiceError(
+      'GEMINI_UNAVAILABLE',
+      503,
+      'Unable to reach Gemini AI service right now. Regular analytics remain available.'
+    ),
+  };
+};
+
+const stripJsonCodeFences = (text) => {
+  const trimmed = String(text || '').trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+};
+
+const parseAndValidateInsightsResponse = (response) => {
+  if (response?.promptFeedback?.blockReason) {
+    throw new AnalyticsServiceError(
+      'GEMINI_BLOCKED_RESPONSE',
+      502,
+      'Gemini AI blocked the analytics request. Regular analytics remain available.'
+    );
+  }
+
+  const finishReason = response?.candidates?.[0]?.finishReason;
+  if (finishReason === 'MAX_TOKENS') {
+    throw new AnalyticsServiceError(
+      'GEMINI_INCOMPLETE_RESPONSE',
+      502,
+      'Gemini AI response was cut off before completing recommendations. Please click Regenerate Insights to retry.'
+    );
+  }
+  if (['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'].includes(finishReason)) {
+    throw new AnalyticsServiceError(
+      'GEMINI_BLOCKED_RESPONSE',
+      502,
+      'Gemini AI could not complete recommendations due to safety filters. Regular analytics remain available.'
+    );
+  }
+
+  const rawText = typeof response?.text === 'string' ? response.text.trim() : '';
+  if (!rawText) {
+    throw new AnalyticsServiceError(
+      'GEMINI_EMPTY_RESPONSE',
+      502,
+      'Gemini AI returned an empty response. Please click Regenerate Insights to retry.'
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stripJsonCodeFences(rawText));
+  } catch {
+    throw new AnalyticsServiceError(
+      'GEMINI_INVALID_RESPONSE',
+      502,
+      'Gemini AI returned an unexpected response format. Please click Regenerate Insights to retry.'
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new AnalyticsServiceError(
+      'GEMINI_INVALID_RESPONSE',
+      502,
+      'Gemini AI returned an unexpected response structure. Please click Regenerate Insights to retry.'
+    );
+  }
+
+  const rawRecommendations = Array.isArray(parsed.recommendations) ? parsed.recommendations : [];
+  const sanitizedRecommendations = rawRecommendations
+    .filter(
+      (rec) =>
+        rec &&
+        typeof rec.title === 'string' &&
+        rec.title.trim() &&
+        typeof rec.observation === 'string' &&
+        rec.observation.trim() &&
+        typeof rec.recommendation === 'string' &&
+        rec.recommendation.trim()
+    )
+    .slice(0, 6)
+    .map((rec) => ({
+      category: INSIGHT_CATEGORIES.includes(rec.category) ? rec.category : 'Operational Improvements',
+      title: rec.title.trim(),
+      observation: rec.observation.trim(),
+      recommendation: rec.recommendation.trim(),
+    }));
+
+  if (sanitizedRecommendations.length === 0) {
+    throw new AnalyticsServiceError(
+      'GEMINI_EMPTY_RESPONSE',
+      502,
+      'Gemini AI did not return structured recommendations. Please try regenerating.'
+    );
+  }
+
+  const executiveSummary =
+    typeof parsed.executiveSummary === 'string' ? parsed.executiveSummary.trim() : '';
+  if (!executiveSummary) {
+    throw new AnalyticsServiceError(
+      'GEMINI_INCOMPLETE_RESPONSE',
+      502,
+      'Gemini AI returned incomplete insights without an executive summary. Please try regenerating.'
+    );
+  }
+
+  return {
+    executiveSummary,
+    recommendations: sanitizedRecommendations,
+  };
+};
+
+const requestInsightsFromModel = async ({
+  ai,
+  modelName,
+  prompt,
+  systemInstruction,
+  responseSchema,
+  attemptTimeoutMs,
+}) => {
+  return ai.models.generateContent({
+    model: modelName,
+    contents: prompt,
+    config: {
+      systemInstruction,
+      temperature: 0.3,
+      responseMimeType: 'application/json',
+      responseSchema,
+      httpOptions: { timeout: attemptTimeoutMs },
+      abortSignal: AbortSignal.timeout(attemptTimeoutMs),
+    },
+  });
+};
+
 const generateBusinessInsights = async (periodParam = '7d') => {
   const summary = await getAnalyticsSummary(periodParam);
+  const { primaryModel, models } = getAnalyticsModelConfig();
 
   if (!summary.meta.hasOrders) {
     return {
@@ -631,7 +946,7 @@ const generateBusinessInsights = async (periodParam = '7d') => {
       hasEnoughData: false,
       executiveSummary: `No orders were recorded during ${summary.meta.periodLabel.toLowerCase()}, so AI recommendations cannot be generated yet.`,
       recommendations: [],
-      model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+      model: primaryModel,
       generatedAt: new Date().toISOString(),
     };
   }
@@ -645,129 +960,112 @@ const generateBusinessInsights = async (periodParam = '7d') => {
     );
   }
 
-  const modelName = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   const aggregatedStats = buildGeminiPayload(summary);
 
   const systemInstruction = [
     'You are an expert restaurant business advisor for RESTOSMART (currency: INR / ₹).',
     'Analyze ONLY the provided aggregated restaurant statistics.',
     'STRICT RULE: Never invent, estimate, or extrapolate revenue totals, order counts, dish quantities, or percentages not explicitly present in the input JSON.',
+    'The input JSON contains menu selling prices (priceINR) and gross sales revenue (revenueINR) only — NO ingredient costs, COGS, profit margins, profitability figures, or labor/staffing costs are provided.',
+    'STRICT RULE: Never claim, imply, or assume that any dish, category, or shift is "high-margin", "low-margin", "profitable", "higher-profit", or "cost-effective", and never claim ingredient or labor cost savings. Describe items strictly by selling price, gross sales revenue, order volume, and units sold.',
+    'Always distinguish pendingRevenue (unpaid or pending settlement) from confirmedRevenue and demoRevenue rather than treating pending revenue as collected cash.',
+    'When eligibleOrders is small (e.g., fewer than 10 orders), explicitly acknowledge the limited sample size as an early observation rather than making sweeping or overly confident conclusions.',
+    'Treat menu.catalogCount strictly as the active, non-deleted menu catalog count.',
     'If previous-period baseline is false or a metric is zero, acknowledge it honestly rather than inventing comparisons.',
-    'Provide concise, practical, manager-ready recommendations tailored to these exact figures.',
+    'Provide concise, practical, manager-ready recommendations tailored strictly to these exact figures.',
   ].join(' ');
 
-  const prompt = `Analyze these aggregated restaurant metrics for "${summary.meta.periodLabel}" and return 5 structured recommendations (covering Revenue Opportunities, Menu Strategy, Staff Management, Promotional Strategy, and Operational Improvements where relevant to the data):\n\n${JSON.stringify(aggregatedStats, null, 2)}`;
+  const prompt = `Analyze these aggregated restaurant metrics for "${summary.meta.periodLabel}" and return up to 5 structured recommendations (covering Revenue Opportunities, Menu Strategy, Staff Management, Promotional Strategy, and Operational Improvements where supported by the data; do not make unsupported profit-margin, cost, or high-confidence claims on small order counts):\n\n${JSON.stringify(aggregatedStats, null, 2)}`;
 
   const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
+  const responseSchema = buildInsightsResponseSchema();
+  const startedAt = Date.now();
+  let lastError = null;
 
-  let response;
-  try {
-    response = await ai.models.generateContent({
-      model: modelName,
-      contents: prompt,
-      config: {
+  for (let i = 0; i < models.length; i += 1) {
+    const modelName = models[i];
+    const remainingBudget = ANALYTICS_TOTAL_BUDGET_MS - (Date.now() - startedAt);
+    if (i > 0 && remainingBudget < MIN_FALLBACK_BUDGET_MS) {
+      console.warn(
+        `[AI Insights] Skipping fallback model '${modelName}' (remaining budget ${remainingBudget}ms < ${MIN_FALLBACK_BUDGET_MS}ms).`
+      );
+      break;
+    }
+
+    const attemptTimeoutMs = Math.min(ANALYTICS_ATTEMPT_TIMEOUT_MS, Math.max(remainingBudget, 1000));
+    const attemptStartedAt = Date.now();
+
+    try {
+      const response = await requestInsightsFromModel({
+        ai,
+        modelName,
+        prompt,
         systemInstruction,
-        temperature: 0.3,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            executiveSummary: {
-              type: Type.STRING,
-              description: 'A 1-2 sentence factual overview grounded strictly in the provided metrics.',
-            },
-            recommendations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  category: {
-                    type: Type.STRING,
-                    enum: INSIGHT_CATEGORIES,
-                  },
-                  title: {
-                    type: Type.STRING,
-                    description: 'Short, clear heading (3-7 words).',
-                  },
-                  observation: {
-                    type: Type.STRING,
-                    description: 'Specific observation citing actual numbers from the input data.',
-                  },
-                  recommendation: {
-                    type: Type.STRING,
-                    description: 'Concrete, actionable step the restaurant manager can take.',
-                  },
-                },
-                required: ['category', 'title', 'observation', 'recommendation'],
-              },
-            },
-          },
-          required: ['executiveSummary', 'recommendations'],
-        },
-      },
-    });
-  } catch (err) {
-    const rawMsg = err?.message || String(err);
-    const status = err?.status || err?.statusCode;
-    if (status === 429 || /quota|rate limit|resource_exhausted/i.test(rawMsg)) {
-      throw new AnalyticsServiceError(
-        'GEMINI_QUOTA_EXCEEDED',
-        503,
-        'Gemini AI quota or rate limit exceeded. Please try again later; regular analytics remain available.'
+        responseSchema,
+        attemptTimeoutMs,
+      });
+
+      const validated = parseAndValidateInsightsResponse(response);
+      const totalMs = Date.now() - startedAt;
+
+      if (i > 0) {
+        console.info(
+          `[AI Insights] Fallback succeeded using '${modelName}' in ${totalMs}ms (${validated.recommendations.length} recommendations).`
+        );
+      }
+
+      return {
+        period: summary.meta.period,
+        periodLabel: summary.meta.periodLabel,
+        hasEnoughData: true,
+        executiveSummary: validated.executiveSummary,
+        recommendations: validated.recommendations,
+        model: modelName,
+        generatedAt: new Date().toISOString(),
+      };
+    } catch (err) {
+      const attemptMs = Date.now() - attemptStartedAt;
+      let classified;
+
+      if (err instanceof AnalyticsServiceError) {
+        const retryableParseFailure = [
+          'GEMINI_EMPTY_RESPONSE',
+          'GEMINI_INCOMPLETE_RESPONSE',
+          'GEMINI_INVALID_RESPONSE',
+        ].includes(err.code);
+        classified = { retryable: retryableParseFailure, error: err };
+      } else {
+        classified = classifyGeminiError(err, modelName);
+      }
+
+      lastError = classified.error;
+      const upstreamStatus = err?.status || err?.statusCode || 'none';
+      const safeDetail = sanitizeLogMessage(err?.message || err);
+      console.warn(
+        `[AI Insights] Model '${modelName}' failed (${classified.error.code}, status=${upstreamStatus}, duration=${attemptMs}ms): ${safeDetail}`
       );
+
+      const hasNextModel = i < models.length - 1;
+      if (!classified.retryable || !hasNextModel) {
+        break;
+      }
+
+      console.info(`[AI Insights] Falling back from '${modelName}' to '${models[i + 1]}'.`);
     }
-    if (status === 401 || status === 403 || /api key|permission|unauthorized/i.test(rawMsg)) {
-      throw new AnalyticsServiceError(
-        'GEMINI_AUTH_ERROR',
-        503,
-        'Gemini AI authentication failed. Please verify GEMINI_API_KEY on the server.'
-      );
-    }
-    throw new AnalyticsServiceError(
+  }
+
+  const totalMs = Date.now() - startedAt;
+  console.error(
+    `[AI Insights] Generation failed after ${totalMs}ms: ${lastError?.code || 'GEMINI_UNAVAILABLE'} (HTTP ${lastError?.statusCode || 503}).`
+  );
+  throw (
+    lastError ||
+    new AnalyticsServiceError(
       'GEMINI_UNAVAILABLE',
       503,
       'Unable to reach Gemini AI service right now. Regular analytics remain available.'
-    );
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(response?.text || '{}');
-  } catch {
-    throw new AnalyticsServiceError(
-      'GEMINI_INVALID_RESPONSE',
-      502,
-      'Gemini AI returned an unexpected response format. Please click Regenerate Insights to retry.'
-    );
-  }
-
-  if (!parsed || !Array.isArray(parsed.recommendations) || parsed.recommendations.length === 0) {
-    throw new AnalyticsServiceError(
-      'GEMINI_EMPTY_RESPONSE',
-      502,
-      'Gemini AI did not return structured recommendations. Please try regenerating.'
-    );
-  }
-
-  const sanitizedRecommendations = parsed.recommendations
-    .filter((rec) => rec && rec.title && rec.observation && rec.recommendation)
-    .slice(0, 6)
-    .map((rec) => ({
-      category: INSIGHT_CATEGORIES.includes(rec.category) ? rec.category : 'Operational Improvements',
-      title: String(rec.title).trim(),
-      observation: String(rec.observation).trim(),
-      recommendation: String(rec.recommendation).trim(),
-    }));
-
-  return {
-    period: summary.meta.period,
-    periodLabel: summary.meta.periodLabel,
-    hasEnoughData: true,
-    executiveSummary: String(parsed.executiveSummary || '').trim(),
-    recommendations: sanitizedRecommendations,
-    model: modelName,
-    generatedAt: new Date().toISOString(),
-  };
+    )
+  );
 };
 
 module.exports = {
@@ -784,4 +1082,8 @@ module.exports = {
   buildOperationsAnalytics,
   getAnalyticsSummary,
   generateBusinessInsights,
+  getAnalyticsModelConfig,
+  classifyGeminiError,
+  parseAndValidateInsightsResponse,
+  sanitizeLogMessage,
 };
